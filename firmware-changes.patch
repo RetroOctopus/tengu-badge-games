@@ -1,0 +1,370 @@
+diff --git a/firmware/README.md b/firmware/README.md
+index 9d3ed53..3b86f1a 100644
+--- a/firmware/README.md
++++ b/firmware/README.md
+@@ -88,6 +88,24 @@ doesn't undo them. Desk hints: `hunt/HINTS.md`.
+   or `/phrack`. The first open extracts the archive to `/phrack/.cache/` (a few
+   seconds). Reader keys: UP/DOWN scroll, SHIFT (caps lock) then UP/DOWN pages, LEFT/RIGHT pan, B back.
+ 
++## Games (built in)
++
++**Games** on the main menu lists games built into the firmware: **Tengu Crawler** and
++**Tengu Invaders** (github.com/RetroOctopus). They need no SD card. Each is a program like the
++ones Files runs, built with `sh build.sh builtin` and kept in `rs/builtin/`; to add another,
++drop its `.elf` there and add a line to `GAMES` in `rs/src/main.rs`.
++
++Programs can keep one small save (up to 1 KB) in NVS, namespace `appsave`, so it survives a reboot
++or a new SD card and never shows in **Files**:
++
++```c
++int32_t badge_save_read(void *buf, int32_t len);         // bytes read, 0 if none yet, -1 on error
++int32_t badge_save_write(const void *buf, int32_t len);  // len, or -1 on error
++```
++
++Each program gets its own slot: its file name for programs run from **Files**, `tengu_crawler`
++for the built-in games (`tengu_crawler`, `tengu_invaders`). A program that uses these functions won't start on firmware without them.
++
+ ## Build from source
+ 
+ Needs: asdf (`.tool-versions`), uv, ESP-IDF v6.0.3 in `~/esp/esp-idf`, the Rust Xtensa toolchain
+diff --git a/firmware/rs/src/elf/api.rs b/firmware/rs/src/elf/api.rs
+index 5b395f0..89350f8 100644
+--- a/firmware/rs/src/elf/api.rs
++++ b/firmware/rs/src/elf/api.rs
+@@ -6,6 +6,7 @@ use embedded_graphics::mono_font::MonoFont;
+ use embedded_graphics::pixelcolor::raw::RawU16;
+ use embedded_graphics::pixelcolor::Rgb565;
+ use esp_idf_svc::hal::delay::FreeRtos;
++use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
+ use esp_idf_svc::sys::{esp_elf_register_symbol, esp_elfsym, esp_timer_get_time};
+ 
+ use super::context::with_devices;
+@@ -16,12 +17,21 @@ const NO_KEY: c_int = -1;
+ const KEY_CODE_ROW_STRIDE: c_int = 16;
+ const MICROS_PER_MILLI: i64 = 1000;
+ const FONTS: [&MonoFont; 3] = [&ui::SMALL, &ui::BODY, &ui::TITLE];
+-const SYMBOL_COUNT: usize = 11;
++const SYMBOL_COUNT: usize = 13;
++// Programs get one small save each, kept in NVS so it survives a reboot or a new SD card.
++const SAVE_NAMESPACE: &str = "appsave";
++const SAVE_MAX_BYTES: usize = 1024;
++const NVS_KEY_MAX: usize = 15;
++const SAVE_FAILED: c_int = -1;
+ 
+ // The username. Only changed from the main loop, never while a program runs, so the pointer
+ // badge_name() hands out stays valid for the whole run.
+ static BOARD_NAME: Mutex<Option<CString>> = Mutex::new(None);
+ 
++// Where programs save: the NVS namespace, and the slot (NVS key) of the program now running.
++static SAVE_STORE: Mutex<Option<EspNvs<NvsDefault>>> = Mutex::new(None);
++static SAVE_SLOT: Mutex<String> = Mutex::new(String::new());
++
+ struct SymbolTable([esp_elfsym; SYMBOL_COUNT]);
+ 
+ unsafe impl Sync for SymbolTable {}
+@@ -41,6 +51,8 @@ static SYMBOLS: SymbolTable = SymbolTable([
+     symbol(c"badge_millis", badge_millis as *const c_void),
+     symbol(c"badge_delay_ms", badge_delay_ms as *const c_void),
+     symbol(c"badge_name", badge_name as *const c_void),
++    symbol(c"badge_save_read", badge_save_read as *const c_void),
++    symbol(c"badge_save_write", badge_save_write as *const c_void),
+     esp_elfsym { name: ptr::null(), sym: ptr::null() },
+ ]);
+ 
+@@ -50,8 +62,25 @@ pub fn set_name(name: &str) {
+     }
+ }
+ 
+-pub fn register(name: &str) {
++/// Names the save slot of the next program: its file name (or built-in name), cut to an NVS key.
++pub fn set_save_slot(program: &str) {
++    let slot: String = program
++        .chars()
++        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
++        .map(|c| c.to_ascii_lowercase())
++        .take(NVS_KEY_MAX)
++        .collect();
++    if let Ok(mut stored) = SAVE_SLOT.lock() {
++        *stored = if slot.is_empty() { "app".to_string() } else { slot };
++    }
++}
++
++pub fn register(name: &str, nvs: EspDefaultNvsPartition) {
+     set_name(name);
++    match EspNvs::new(nvs, SAVE_NAMESPACE, true) {
++        Ok(store) => *SAVE_STORE.lock().unwrap() = Some(store),
++        Err(e) => log::error!("no save storage for programs: {e}"),
++    }
+     let code = unsafe { esp_elf_register_symbol(SYMBOLS.0.as_ptr()) };
+     if code != 0 {
+         log::error!("cannot register badge api for programs: {code}");
+@@ -131,3 +160,52 @@ extern "C" fn badge_name() -> *const c_char {
+     let stored = BOARD_NAME.lock();
+     stored.ok().and_then(|name| name.as_ref().map(|n| n.as_ptr())).unwrap_or(c"".as_ptr())
+ }
++
++/// Copies this program's save into `buf`. Returns the bytes copied, 0 if it has never saved, -1 on error.
++extern "C" fn badge_save_read(buf: *mut c_void, len: c_int) -> c_int {
++    if buf.is_null() || len <= 0 {
++        return SAVE_FAILED;
++    }
++    let (Ok(store), Ok(slot)) = (SAVE_STORE.lock(), SAVE_SLOT.lock()) else {
++        return SAVE_FAILED;
++    };
++    let Some(store) = store.as_ref() else {
++        return SAVE_FAILED;
++    };
++    let mut saved = [0u8; SAVE_MAX_BYTES];
++    match store.get_blob(&slot, &mut saved) {
++        Ok(Some(data)) => {
++            let n = data.len().min(len as usize);
++            // SAFETY: the program passed a buffer of at least `len` bytes, and n <= len.
++            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), buf.cast::<u8>(), n) };
++            n as c_int
++        }
++        Ok(None) => 0,
++        Err(e) => {
++            log::warn!("program save read failed: {e}");
++            SAVE_FAILED
++        }
++    }
++}
++
++/// Replaces this program's save with `len` bytes from `buf` (at most 1 KB). Returns `len`, or -1 on error.
++extern "C" fn badge_save_write(buf: *const c_void, len: c_int) -> c_int {
++    if buf.is_null() || len <= 0 || len as usize > SAVE_MAX_BYTES {
++        return SAVE_FAILED;
++    }
++    let (Ok(mut store), Ok(slot)) = (SAVE_STORE.lock(), SAVE_SLOT.lock()) else {
++        return SAVE_FAILED;
++    };
++    let Some(store) = store.as_mut() else {
++        return SAVE_FAILED;
++    };
++    // SAFETY: the program passed a buffer of at least `len` bytes.
++    let data = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len as usize) };
++    match store.set_blob(&slot, data) {
++        Ok(()) => len,
++        Err(e) => {
++            log::warn!("program save write failed: {e}");
++            SAVE_FAILED
++        }
++    }
++}
+diff --git a/firmware/rs/src/elf/loader.rs b/firmware/rs/src/elf/loader.rs
+index 77ca881..ae51022 100644
+--- a/firmware/rs/src/elf/loader.rs
++++ b/firmware/rs/src/elf/loader.rs
+@@ -61,6 +61,16 @@ pub fn read(path: &Path) -> Result<Vec<u8>, Error> {
+     Ok(bytes)
+ }
+ 
++/// Copies a program built into the firmware into RAM, where the loader can read it aligned.
++pub fn copy(elf: &[u8]) -> Result<Vec<u8>, Error> {
++    check_fits_in_ram(elf.len())?;
++    let mut bytes = Vec::new();
++    bytes.try_reserve_exact(elf.len()).map_err(|_| too_big(elf.len()))?;
++    bytes.extend_from_slice(elf);
++    check_header(&bytes)?;
++    Ok(bytes)
++}
++
+ fn check_fits_in_ram(size: usize) -> Result<(), Error> {
+     let largest_block = unsafe { heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) };
+     let room_per_copy = free_heap().saturating_sub(HEAP_RESERVE) / COPIES_IN_RAM;
+diff --git a/firmware/rs/src/elf/mod.rs b/firmware/rs/src/elf/mod.rs
+index 5c49fb9..d395b95 100644
+--- a/firmware/rs/src/elf/mod.rs
++++ b/firmware/rs/src/elf/mod.rs
+@@ -14,7 +14,24 @@ pub use loader::Error;
+ 
+ pub fn run<D: DrawTarget<Color = Rgb565>>(path: &Path, display: &mut D, keys: &mut Keys) -> Result<(), Error> {
+     let file = loader::read(path)?;
+-    let mut program = loader::Program::load(&file)?;
++    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
++    start(&file, &stem, display, keys)
++}
++
++/// Runs a program built into the firmware. `save_name` picks its save slot.
++pub fn run_builtin<D: DrawTarget<Color = Rgb565>>(
++    elf: &[u8],
++    save_name: &str,
++    display: &mut D,
++    keys: &mut Keys,
++) -> Result<(), Error> {
++    let file = loader::copy(elf)?;
++    start(&file, save_name, display, keys)
++}
++
++fn start<D: DrawTarget<Color = Rgb565>>(file: &[u8], save_name: &str, display: &mut D, keys: &mut Keys) -> Result<(), Error> {
++    let mut program = loader::Program::load(file)?;
++    api::set_save_slot(save_name);
+     context::while_running(display, keys, || program.start());
+     Ok(())
+ }
+diff --git a/firmware/rs/src/main.rs b/firmware/rs/src/main.rs
+index 1a7c097..057f035 100644
+--- a/firmware/rs/src/main.rs
++++ b/firmware/rs/src/main.rs
+@@ -44,11 +44,46 @@ const DISPLAY_BUFFER_SIZE: usize = 4096;
+ const DISPLAY_ORIENTATION: Orientation = Orientation::new().rotate(Rotation::Deg90).flip_horizontal();
+ const LOOP_DELAY_MS: u32 = 10;
+ const NVS_NAMESPACE: &str = "chat";
++// Games built into the firmware, listed under Games on the main menu. Each is a program like
++// the ones Files runs from the SD card, built with `sh build.sh builtin` so it saves through
++// badge_save_read/write; `save` names its save slot. To add a game: put its .elf in
++// rs/builtin/ and add a line here.
++struct BuiltinGame {
++    name: &'static str,
++    elf: &'static [u8],
++    save: &'static str,
++}
++const GAMES: [BuiltinGame; 2] = [
++    BuiltinGame {
++        name: "Tengu Crawler",
++        elf: include_bytes!("../builtin/tengu_crawler.elf"),
++        save: "tengu_crawler",
++    },
++    BuiltinGame {
++        name: "Tengu Invaders",
++        elf: include_bytes!("../builtin/tengu_invaders.elf"),
++        save: "tengu_invaders",
++    },
++];
++const GAMES_TITLE: &str = "// games";
++const GAMES_HINT: &str = "UP/DOWN move   A play   B back";
+ 
+ const MENU_HINT: &str = "UP/DOWN move   A open";
+-const MENU_ITEMS: [&str; 11] =
+-    ["Chat", "IR blaster", "Nametag", "Badge swap", "LEDs", "Phrack", "Matrix", "Files", "Wi-Fi", "Sponsors", "About"];
+-const MENU_APPS: [App; 11] = [
++const MENU_ITEMS: [&str; 12] = [
++    "Chat",
++    "IR blaster",
++    "Nametag",
++    "Badge swap",
++    "LEDs",
++    "Phrack",
++    "Matrix",
++    "Files",
++    "Wi-Fi",
++    "Sponsors",
++    "About",
++    "Games",
++];
++const MENU_APPS: [App; 12] = [
+     App::Chat,
+     App::IrBlaster,
+     App::Nametag,
+@@ -60,6 +95,7 @@ const MENU_APPS: [App; 11] = [
+     App::Wifi,
+     App::Sponsors,
+     App::About,
++    App::Games,
+ ];
+ const ABOUT_TITLE: &str = "// about";
+ // Pressing A this many times in a row on the About page shows Sir Jaffalot.
+@@ -95,6 +131,7 @@ enum App {
+     Phrack,
+     Leds,
+     Matrix,
++    Games,
+     Nametag,
+     Sponsors,
+     About,
+@@ -124,6 +161,8 @@ struct Badge<'a, D> {
+     selected: usize,
+     name: String,
+     about_presses: u8,
++    games_sel: usize,
++    games_failed: bool,
+ }
+ 
+ fn main() {
+@@ -150,7 +189,7 @@ fn main() {
+     let nametag = nametag::NametagApp::load(&nvs, &board_id);
+     let name = nametag.lora_name().to_string();
+     log::info!("board id: {board_id}, username: {name}");
+-    elf::register(&name);
++    elf::register(&name, nvs_partition.clone());
+     let chat = init_chat(&nvs, &mut radio, radio_ok, &name);
+     let hunt = hunt::Hunt::new(&board_id, &nvs_partition);
+     let mut badge = Badge {
+@@ -177,6 +216,8 @@ fn main() {
+         selected: 0,
+         name,
+         about_presses: 0,
++        games_sel: 0,
++        games_failed: false,
+     };
+     badge.take_swap_unlock();
+     log_ir_self_check();
+@@ -296,6 +337,7 @@ impl<D: DrawTarget<Color = Rgb565>> Badge<'_, D> {
+             Some(App::Phrack) => self.phrack.key(k, shift, &mut self.display),
+             Some(App::Leds) => self.ledapp.key(k, shift, &mut self.display, &self.nvs),
+             Some(App::Matrix) => self.matrix.key(k),
++            Some(App::Games) => self.games_key(k),
+             Some(App::Nametag) => {
+                 let leave = self.nametag.key(k, shift, &mut self.display, &self.nvs);
+                 self.take_rename();
+@@ -366,12 +408,60 @@ impl<D: DrawTarget<Color = Rgb565>> Badge<'_, D> {
+             App::Phrack => self.phrack.open(&mut self.display, &mut self.sd),
+             App::Leds => self.ledapp.draw(&mut self.display),
+             App::Matrix => self.matrix.open(&mut self.display),
++            App::Games => self.show_games(),
+             App::Nametag => self.nametag.open(&mut self.display),
+             App::Sponsors => self.sponsors.draw(&mut self.display),
+             App::About => self.show_about(),
+         }
+     }
+ 
++    fn game_names() -> Vec<&'static str> {
++        GAMES.iter().map(|g| g.name).collect()
++    }
++
++    fn show_games(&mut self) {
++        self.games_failed = false;
++        ui::menu(&mut self.display, GAMES_TITLE, &Self::game_names(), self.games_sel, GAMES_HINT);
++    }
++
++    // The games list: UP/DOWN to choose, A to play, B back to the main menu.
++    fn games_key(&mut self, k: Key) -> bool {
++        if self.games_failed {
++            if keys::is_back(k) {
++                self.show_games();
++            }
++            return false;
++        }
++        if keys::is_back(k) {
++            return true;
++        }
++        if keys::is_go(k) {
++            self.run_game(self.games_sel);
++            return false;
++        }
++        if let Some(sel) = keys::wrap_selection(k, self.games_sel, GAMES.len()) {
++            let old = self.games_sel;
++            self.games_sel = sel;
++            ui::menu_select(&mut self.display, &Self::game_names(), old, sel, GAMES_HINT);
++        }
++        false
++    }
++
++    // Runs a built-in game; back to the list when it quits, or an error page if it cannot start.
++    fn run_game(&mut self, i: usize) {
++        let game = &GAMES[i];
++        match elf::run_builtin(game.elf, game.save, &mut self.display, &mut self.keys) {
++            Ok(()) => self.show_games(),
++            Err(e) => {
++                log::warn!("cannot run {}: {e}", game.name);
++                let first = format!("cannot run {}", game.name);
++                let reason = e.to_string();
++                ui::text_page(&mut self.display, GAMES_TITLE, &[&first, &reason], ui::BACK_HINT);
++                self.games_failed = true;
++            }
++        }
++    }
++
+     fn show_menu(&mut self) {
+         self.open = None;
+         ui::menu(&mut self.display, &format!("// {}", self.name), &MENU_ITEMS, self.selected, MENU_HINT);
