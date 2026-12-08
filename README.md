@@ -12,7 +12,7 @@ Made by RetroOctopus ("Will"): [RetroOctopus.com](https://retrooctopus.com),
 
 | Game | What it is | Also on the SD card |
 |---|---|---|
-| **Tengu Crawler** | A side-view dungeon crawl: four floors of coloured doors, a boss at the bottom of each, and secrets for the curious. | [tengu-crawler](https://github.com/RetroOctopus/tengu-crawler) |
+| **Tengu Crawler** | A side-view dungeon crawl: six floors of coloured doors, a boss at the bottom of each, and secrets for the curious. | [tengu-crawler](https://github.com/RetroOctopus/tengu-crawler) |
 | **Tengu Invaders** | Space-Invaders-style: 60 waves, a bomb, an energy shield, and a giant tengu mothership every tenth wave. | [tengu-invaders](https://github.com/RetroOctopus/tengu-invaders) |
 
 Each game's own repo has its README (controls and details) and its SD card
