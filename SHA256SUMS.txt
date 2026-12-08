@@ -1,2 +1,0 @@
-c10ad9e33ce3a804b339051b9cf9fa0250308fa1b833a18b5c91564da1791336 *tengu_badge_games_update.bin
-aa9b83c9c9ba222c42a81d652e0cf62079146972b6e92eaf427844f46662a7f9 *tengu_badge_games_full.bin

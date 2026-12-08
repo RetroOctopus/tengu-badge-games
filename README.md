@@ -15,9 +15,11 @@ Made by RetroOctopus ("Will"): [RetroOctopus.com](https://retrooctopus.com),
 | **Tengu Crawler** | A side-view dungeon crawl: four floors of coloured doors, a boss at the bottom of each, and secrets for the curious. | [tengu-crawler](https://github.com/RetroOctopus/tengu-crawler) |
 | **Tengu Invaders** | Space-Invaders-style: 60 waves, a bomb, an energy shield, and a giant tengu mothership every tenth wave. | [tengu-invaders](https://github.com/RetroOctopus/tengu-invaders) |
 
-Each game's own page has the controls and the details. You can also play either
-one without flashing anything: copy its `.elf` to the SD card and run it from
-**Files**.
+Each game's own repo has its README (controls and details) and its SD card
+version, a `.elf` you can run from **Files** without flashing anything:
+
+- [github.com/RetroOctopus/tengu-crawler](https://github.com/RetroOctopus/tengu-crawler)
+- [github.com/RetroOctopus/tengu-invaders](https://github.com/RetroOctopus/tengu-invaders)
 
 ## Files
 
@@ -25,8 +27,6 @@ one without flashing anything: copy its `.elf` to the SD card and run it from
 |---|---|---|
 | `tengu_badge_games_update.bin` | `0x10000` | Replaces only the firmware. Keeps your nametag, chat settings, saved IR codes and hunt progress. **Use this one.** |
 | `tengu_badge_games_full.bin` | `0x0` | The whole flash, for a badge that was erased or runs other firmware. **Wipes** your nametag, chat settings, IR codes and hunt progress. |
-| `SHA256SUMS.txt` | | Checksums of both files. |
-| `firmware-changes.patch` | | The source changes, against the official firmware. |
 
 Everything else on the badge is the official firmware, unchanged: chat, IR
 blaster, nametag, badge swap, LEDs, Phrack, Matrix, Files, Wi-Fi, sponsors and
@@ -95,5 +95,5 @@ The firmware is based on the official TenguCon 3.0 badge firmware, build
 `69d9791`: [github.com/Maka8295/Badge2026](https://github.com/Maka8295/Badge2026).
 Hardware by Jonathan Black; firmware by djnn, Claude and Jonathan. Licensed
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); this modified version
-is shared under the same license. The changes are in `firmware-changes.patch`:
-the Games menu, the built-in games, and the two save functions.
+is shared under the same license. What was changed: a Games menu with the two
+games built in, and the two save functions above.
